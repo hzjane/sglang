@@ -263,7 +263,7 @@ class TestExpertCache(_CacheCase):
         behind: every expert is rebuilt, also those of the first group, which ran before the
         read."""
 
-        def fails_midway(fd, layout, host):
+        def fails_midway(fd, layout, host, *, force_bounce=False):
             for rows in host.values():
                 rows.fill_(-3.0)  # rows written, then the error
             raise OSError(errno.EIO, "Input/output error")
@@ -482,9 +482,9 @@ class TestExpertCache(_CacheCase):
             "w13_scales": torch.randn(E, 3).bfloat16(),
             "w2_g_idx": torch.empty(E, 0, dtype=torch.int32),
         }
-        for aligned in (False, True):
+        for aligned, force_bounce in ((False, False), (True, False), (True, True)):
             with (
-                self.subTest(aligned=aligned),
+                self.subTest(aligned=aligned, force_bounce=force_bounce),
                 tempfile.TemporaryDirectory() as folder,
                 patch.object(expert_cache, "_BATCH_BYTES", 3 * 20480),
             ):
@@ -495,11 +495,28 @@ class TestExpertCache(_CacheCase):
                 back = {k: torch.zeros_like(v) for k, v in host.items()}
                 if aligned:  # page-aligned tables, as a pinned store's
                     back["w13_qweight"] = _mapped(back["w13_qweight"])
-                self.assertTrue(cache.read(back))
+                self.assertTrue(cache.read(back, force_bounce=force_bounce))
                 for name in host:
                     self.assertTrue(_same(back[name], host[name]))
                 other = ExpertCache(cache.path, {"key": "other"})
                 self.assertFalse(other.read(back))
+
+    def test_forced_bounce_uses_staging_for_aligned_disk_rows(self):
+        name = "w13_qweight"
+        expected = torch.arange(2048, dtype=torch.int32).view(2, 1024)
+        host = {name: _mapped(torch.zeros_like(expected))}
+        with tempfile.TemporaryDirectory() as folder:
+            cache = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+            cache.write({name: expected})
+            reader = expert_cache.ExpertReader(cache, host, force_bounce=True)
+            destination = host[name][0].data_ptr()
+            request = [(1, {name: destination})]
+            self.assertEqual(destination % 4096, 0)
+            jobs, copies = reader.jobs(request)
+            self.assertNotEqual(jobs[0][2][0][0], destination)
+            self.assertEqual(copies[0][0], destination)
+            expert_cache.read_many([(reader, request)])
+            self.assertTrue(_same(host[name][0], expected[1]))
 
     def test_a_layer_file_under_another_key_is_replaced(self):
         """A layer's entry written under a new layer key removes its file under the old one

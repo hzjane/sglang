@@ -187,7 +187,13 @@ def write_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) 
             raise OSError(f"short write at {offset}")
 
 
-def read_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) -> None:
+def read_experts(
+    fd: int,
+    layout: ObjectLayout,
+    host: Dict[str, torch.Tensor],
+    *,
+    force_bounce: bool = False,
+) -> None:
     """Read every expert into ``host`` (``[E, ...]`` per tensor): straight into rows that are
     whole, aligned blocks of direct I/O (a pinned store's large rows; the alignment is 4 KiB,
     not the page size, which is 64 KiB on some kernels), through a page-aligned bounce buffer
@@ -208,7 +214,11 @@ def read_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) -
                     continue
                 padded = -(-nbytes // _ROW_ALIGN) * _ROW_ALIGN
                 row = host[name][e]
-                if row.data_ptr() % _ROW_ALIGN == 0 and nbytes == padded:
+                if (
+                    not force_bounce
+                    and row.data_ptr() % _ROW_ALIGN == 0
+                    and nbytes == padded
+                ):
                     segments.append((row.data_ptr(), nbytes))
                 else:
                     segments.append((None, padded))
@@ -460,7 +470,9 @@ class ExpertCache:
         os.replace(staging, self.path)
         self._written(os.path.getsize(self.path))
 
-    def read(self, host: Dict[str, torch.Tensor]) -> bool:
+    def read(
+        self, host: Dict[str, torch.Tensor], *, force_bounce: bool = False
+    ) -> bool:
         """Fill ``host`` (``[E, ...]`` per tensor) from the entry; False when there is none or
         it does not fit (a later ``write`` then replaces it)."""
         num_experts = next(iter(host.values())).shape[0]
@@ -475,7 +487,7 @@ class ExpertCache:
             ) or os.fstat(fd).st_size != layout.file_bytes(num_experts):
                 self._does_not_fit()
                 return False
-            read_experts(fd, layout, host)
+            read_experts(fd, layout, host, force_bounce=force_bounce)
             if not direct:
                 _drop_page_cache(fd)
             return True
@@ -644,10 +656,17 @@ class ExpertReader:
     """Reads single experts of a layer's entry into host rows, for the disk tier. The file
     stays open while the layer is served: a start under another key may unlink it."""
 
-    def __init__(self, cache: ExpertCache, host: Dict[str, torch.Tensor]):
+    def __init__(
+        self,
+        cache: ExpertCache,
+        host: Dict[str, torch.Tensor],
+        *,
+        force_bounce: bool = False,
+    ):
         self.path = cache.path
         self.layout = ObjectLayout.of_host(host)
         self.fd, _, _ = _open_direct(self.path, os.O_RDONLY, _read_header)
+        self.force_bounce = force_bounce
         self._staging = None  # page-aligned, for rows a read cannot place directly
         self._staging_address = 0
 
@@ -680,7 +699,12 @@ class ExpertReader:
                     continue
                 padded = -(-nbytes // _ROW_ALIGN) * _ROW_ALIGN
                 dest = dests.get(name)
-                if dest is not None and dest % _ROW_ALIGN == 0 and nbytes == padded:
+                if (
+                    not self.force_bounce
+                    and dest is not None
+                    and dest % _ROW_ALIGN == 0
+                    and nbytes == padded
+                ):
                     segments.append((dest, nbytes))
                     continue
                 segments.append((stage + offset, padded))
@@ -773,8 +797,11 @@ def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStor
     restored = ran_check = False
     try:
         first = step.run(groups[0])  # also gives the paged layout
-        store = HostExpertStore(step.rows_like, loads.num_experts)
-        if cache.read(store.host):
+        device = getattr(step.layer, next(iter(first))).device
+        store = HostExpertStore(step.rows_like, loads.num_experts, device=device)
+        # XPU pinned rows are backed by the render-node mapping. O_DIRECT
+        # needs an ordinary aligned buffer that the filesystem can pin.
+        if cache.read(store.host, force_bounce=device.type == "xpu"):
             ran_check = True
             # Compared on the host: a repacking step's rows are views of the layer's whole
             # K-slot table on the GPU, which must not stay alive next to the later groups'.
@@ -978,7 +1005,7 @@ def _versions() -> str:
     # Not SGLang's own version: a git checkout's changes with every commit, and the sources
     # that decide the bytes are in the key by content.
     found = []
-    for name in _PACKAGES:
+    for name in (*_PACKAGES, "triton-xpu", "sglang-kernel-xpu"):
         try:
             found.append(f"{name}={package_version(name)}")
         except PackageNotFoundError:

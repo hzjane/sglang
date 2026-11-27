@@ -1190,7 +1190,7 @@ class ExecMoe(msgspec.Struct):
         "layer's experts are kept there (about the size of the experts), so that later starts "
         "read them instead of loading and repacking them, and experts that do not fit the "
         "host budget (--paged-experts-host-memory-gb) are served from there. Requires "
-        "--enable-paged-experts.",
+        "--enable-paged-experts. XPU runtime disk paging uses eager decode.",
     ] = False
     paged_experts_host_memory_gb: A[
         Optional[float],

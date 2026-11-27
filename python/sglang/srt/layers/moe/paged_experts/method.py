@@ -234,6 +234,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             )
         if self.tiered and not self.loads.waiting:
             _cannot_tier("the checkpoint is not loaded as mapped safetensors files")
+        if self.tiered and self.graphs and self.contract is XPU:
+            _cannot_tier("XPU disk reads require --cuda-graph-backend-decode disabled")
 
     @property
     def tiered(self) -> bool:
@@ -250,14 +252,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             return disk_tier.max_slots(self.host_rows)
         return self.host_rows
 
-    def _expert_cache(self, layer) -> Optional[ExpertCache]:
+    def _expert_cache(self, layer, repacks: bool) -> Optional[ExpertCache]:
         """The layer's expert cache entry, once its checkpoint files are loaded: for a layer
         of more than K experts, with --paged-experts-enable-disk."""
-        if self.num_experts <= self.num_resident or self.contract is XPU:
+        if self.num_experts <= self.num_resident:
             return None
         rows = self.loads.rows_like
         if not get_exec().moe.paged_experts_enable_disk:
-            expert_cache.hint_disk(layer, rows, self.num_experts, self.contract.repacks)
+            if self.contract is not XPU:
+                expert_cache.hint_disk(layer, rows, self.num_experts, repacks)
             return None
         return ExpertCache.for_layer(
             layer,
@@ -266,7 +269,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.base_method,
             rows,
             self.num_experts,
-            self.contract.repacks,
+            repacks,
         )
 
     def process_weights_after_loading(self, layer):
@@ -277,7 +280,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.contract.repacks or isinstance(self.format, Fp8OnlineFormat),
             self.format.unpaged,
         )
-        cache = self._expert_cache(layer)
+        cache = self._expert_cache(layer, step.repacks)
         if self.tiered:
             # Every expert in the cache file, R of them in host rows.
             cache = tier_cache(
@@ -285,8 +288,9 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             )
             views = fill_file(step, cache, _router_top_k(layer))
             step.finish(SimpleNamespace(host=views))
+            device = getattr(layer, next(iter(views))).device
             self.store = TieredExpertStore(
-                step.rows_like, self.num_experts, self.host_rows, cache
+                step.rows_like, self.num_experts, self.host_rows, cache, device=device
             )
         else:
             width = _router_top_k(layer)
@@ -549,11 +553,6 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if xpu:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
             problems.append("XPU prefill graphs must be disabled")
-        if (
-            moe.paged_experts_enable_disk
-            or moe.paged_experts_host_memory_gb is not None
-        ):
-            problems.append("XPU paged experts only supports pinned host memory")
         if not get_moe_runner_backend().is_auto():
             problems.append("XPU paged experts requires --moe-runner-backend auto")
         if layer.moe_runner_config.params_dtype != torch.bfloat16:

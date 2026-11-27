@@ -409,9 +409,16 @@ class TieredExpertStore(HostExpertStore):
     """
 
     def __init__(
-        self, rows: RowsLike, num_experts: int, num_rows: int, cache: ExpertCache
+        self,
+        rows: RowsLike,
+        num_experts: int,
+        num_rows: int,
+        cache: ExpertCache,
+        *,
+        device: Optional[torch.device] = None,
     ):
-        super().__init__(rows, num_rows)
+        super().__init__(rows, num_rows, device=device)
+        self._xpu = device is not None and device.type == "xpu"
         self._num_experts = num_experts
         self.cache = cache
         self.num_rows = num_rows
@@ -422,7 +429,8 @@ class TieredExpertStore(HostExpertStore):
         self.row_expert: List[int] = [-1] * num_rows
         self.row_stamp: List[int] = [0] * num_rows
         self.clock = 0
-        self.device = None  # the transfer kernels' device, once bound
+        if not self._xpu:
+            self.device = None  # the CUDA transfer kernels' device, once bound
         self.state = None  # this layer's row of the model's ``_DeviceState``
         # n, rows [K], slots [K] of the reads a captured step waited for
         self.await_plan = None
@@ -436,13 +444,13 @@ class TieredExpertStore(HostExpertStore):
     @property
     def reader(self) -> ExpertReader:
         if self._reader is None:
-            self._reader = ExpertReader(self.cache, self.host)
+            self._reader = ExpertReader(self.cache, self.host, force_bounce=self._xpu)
         return self._reader
 
     def fill_slots(self, layer, num_slots: int) -> None:
         """Read experts 0..K-1 into the layer's K slots."""
         bufs = {
-            name: torch.empty((num_slots, *t.shape[1:]), dtype=t.dtype)
+            name: torch.empty((num_slots, *t.shape[1:]), dtype=t.dtype, device="cpu")
             for name, t in self.host.items()
         }
         requests = [
@@ -469,7 +477,7 @@ class TieredExpertStore(HostExpertStore):
         read_many([(self.reader, [(e, self._dests(r)) for r, e in enumerate(first)])])
         self.reader.drop_staging()  # sized for all R rows; later reads take at most K
         if not getattr(layer, next(iter(self.host))).is_cuda:
-            return  # a layer on the CPU (unit tests only)
+            return  # eager XPU and CPU use tensor copies
         # Host-planned moves copy through the same kernel as the captured ones.
         self.bind_device_gather(layer)
         self.device = self._gather_args[0].device
@@ -599,11 +607,8 @@ class TieredExpertStore(HostExpertStore):
         """Copy host rows into GPU slots, after the reads landed."""
         if not copies:
             return
-        if self.device is None:  # a layer on the CPU (unit tests only)
-            for name, host in self.host.items():
-                gpu = getattr(layer, name).data
-                for row, slot in copies:
-                    gpu[slot].copy_(host[row])
+        if self.device is None or self._xpu:
+            super().page_in(layer, copies)
             return
         from sglang.kernels.ops.moe.paged_experts import paged_experts_rows_to_slots
 
@@ -621,7 +626,9 @@ class TieredExpertStore(HostExpertStore):
         copies, reads = self.plan(loads)
         if reads and self.device is not None:
             # The GPU must be done with the rows the reads are about to rewrite.
-            torch.cuda.current_stream().synchronize()
+            torch.get_device_module(self.device).current_stream(
+                self.device
+            ).synchronize()
         read_many([(self.reader, reads)])
         self.apply(layer, copies)
 
