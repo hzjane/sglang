@@ -108,7 +108,10 @@ class HostExpertStore:
     method may rebind them after loading.
     """
 
-    def __init__(self, rows: RowsLike, num_experts: int):
+    def __init__(
+        self, rows: RowsLike, num_experts: int, *, device: Optional[torch.device] = None
+    ):
+        self.device = device
         self.host: Dict[str, torch.Tensor] = {
             name: self._alloc((num_experts, *shape), dtype)
             for name, (shape, dtype) in rows.items()
