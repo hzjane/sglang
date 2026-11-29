@@ -111,6 +111,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils import (
+    cdiv,
     cpu_has_amx_support,
     get_bool_env_var,
     get_device_capability,
@@ -3340,25 +3341,46 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
         use_rocm_mxfp8 = self.use_mxfp8 and _is_hip and _is_gfx95_supported
+        w13 = layer.w13_weight
+        w2 = layer.w2_weight
+        w13_scale = (
+            layer.w13_weight_scale_inv if self.block_quant else layer.w13_weight_scale
+        )
+        w2_scale = (
+            layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
+        )
+        block_shape = self.weight_block_size
+        w2_block_shape = self.w2_weight_block_size
+        if (
+            _is_xpu
+            and not self.quant_config.is_checkpoint_fp8_serialized
+            and not self.block_quant
+            and getattr(
+                torch.xpu.get_device_properties(w13.device), "is_integrated_gpu", False
+            )
+        ):
+            # Reuse the graph-safe block FP8 path. Broadcasting the expert's scale
+            # leaves its weights unchanged and gives activations independent token scales.
+            block_shape = w2_block_shape = [128, 128]
+            w13_scale = w13_scale.view(-1, 1, 1).expand(
+                -1, cdiv(w13.shape[-2], 128), cdiv(w13.shape[-1], 128)
+            )
+            w2_scale = w2_scale.view(-1, 1, 1).expand(
+                -1, cdiv(w2.shape[-2], 128), cdiv(w2.shape[-1], 128)
+            )
         return TritonMoeQuantInfo(
-            w13_weight=layer.w13_weight,
-            w2_weight=layer.w2_weight,
+            w13_weight=w13,
+            w2_weight=w2,
             b13=getattr(layer, "w13_weight_bias", None),
             b2=getattr(layer, "w2_weight_bias", None),
             use_mxfp8=use_rocm_mxfp8,
             use_fp8_w8a8=not use_rocm_mxfp8,
-            w13_scale=(
-                layer.w13_weight_scale_inv
-                if self.block_quant
-                else layer.w13_weight_scale
-            ),
-            w2_scale=(
-                layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
-            ),
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
             a13_scale=layer.w13_input_scale,
             a2_scale=layer.w2_input_scale,
-            block_shape=self.weight_block_size,
-            w2_block_shape=self.w2_weight_block_size,
+            block_shape=block_shape,
+            w2_block_shape=w2_block_shape,
         )
 
     def apply(

@@ -85,16 +85,14 @@ def _load_layer(weights, block_fp8, *, paged, graph=False, no_combine=False):
         for expert, row in enumerate(rows):
             param.weight_loader(param, row, name, shard, expert_id=expert)
     layer.quant_method.process_weights_after_loading(layer)
-    if not paged:
-        # The Triton baseline can write into its input. Both methods must see the
-        # same hidden states when they run on the shared dispatch in these tests.
+    if no_combine:
         layer.quant_method.create_moe_runner(
             layer,
             replace(
                 layer.quant_method.moe_runner_config,
                 inplace=False,
-                no_combine=no_combine,
-                no_combine_keep_router_weight=no_combine,
+                no_combine=True,
+                no_combine_keep_router_weight=True,
             ),
         )
     return layer
@@ -133,7 +131,10 @@ def _dispatch(ids, rng):
 
 def _reference_output(layer, dispatch):
     method = layer.quant_method
-    output = method.apply(layer, dispatch).hidden_states
+    # The baseline can write into its input in place.
+    output = method.apply(
+        layer, dispatch._replace(hidden_states=dispatch.hidden_states.clone())
+    ).hidden_states
     if method.moe_runner_config.no_combine:
         output = output.sum(dim=1, dtype=torch.float32).to(torch.bfloat16)
     return output
