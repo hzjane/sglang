@@ -765,9 +765,9 @@ def capture_decode_graph(
 
         # The paged executors are final (sizing ran with the memory pool): link the
         # pre-copies before any decode capture.
-        if not current_platform.is_xpu:
+        if not current_platform.is_xpu or envs.SGLANG_PAGED_EXPERTS_XPU_PRECOPY.get():
             precopy.install(model_runner.model)
-        elif envs.SGLANG_PAGED_EXPERTS_DISK_READ_AHEAD.get():
+        if current_platform.is_xpu and envs.SGLANG_PAGED_EXPERTS_DISK_READ_AHEAD.get():
             precopy.install_xpu_disk_read_ahead(model_runner.model)
     if model_runner.is_draft_worker:
         memory_phase = "draft_decode"

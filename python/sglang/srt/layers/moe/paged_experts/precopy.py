@@ -12,8 +12,8 @@ prediction takes a page-in off the critical path; a wrong one costs its copy and
 
 Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
 top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
-Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
-segments could split the fork from its join.
+Runs in full decode graphs and eager steps with a device executor. XPU pre-copy is opt-in
+and copies at most one expert. Breakable graphs can split the fork from its join.
 """
 
 from __future__ import annotations
@@ -82,6 +82,10 @@ class Precopy:
             blocks = copy_blocks(get_device_core_count(device.index or 0))
         self.margin, self.blocks = margin, blocks
         self.max_copies = min(max_copies, max(0, k - top_k))
+        self._xpu = device.type == "xpu"
+        if self._xpu:
+            self.max_copies = min(1, self.max_copies)
+            self.slot_ids = torch.arange(k, **i32)
         # The plan reads bf16 logits; a router in another 16-bit type (fp16 GPTQ models) writes its
         # GEMV into ``router_out`` and is converted.
         self.logits = torch.zeros((1, e), dtype=torch.bfloat16, device=device)
@@ -106,8 +110,6 @@ class Precopy:
     def launch(self, hidden_states: torch.Tensor) -> None:
         """After the predicting layer's gather: predict, plan and copy on the side stream; the
         target's next ``join`` waits for it."""
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_precopy_plan
-
         r = self.residency
         dev = torch.get_device_module(self.weight.device)
         main = dev.current_stream()
@@ -119,22 +121,29 @@ class Precopy:
             torch.mm(x, self.weight.t(), out=self.router_out)
             if self.router_out is not self.logits:
                 self.logits.copy_(self.router_out)
-            paged_experts_precopy_plan(
-                self.logits[0],
-                self.top_k,
-                self.margin,
-                self.max_copies,
-                r.step,
-                r.slot_expert,
-                r.expert_slot,
-                r.slot_lastuse,
-                self.src,
-                self.dst,
-                self.count,
-                self.last,
-                self.last_stamp,
-                self.counts,
-            )
+            if self._xpu:
+                self._plan_xpu()
+            else:
+                from sglang.kernels.ops.moe.paged_experts import (
+                    paged_experts_precopy_plan,
+                )
+
+                paged_experts_precopy_plan(
+                    self.logits[0],
+                    self.top_k,
+                    self.margin,
+                    self.max_copies,
+                    r.step,
+                    r.slot_expert,
+                    r.expert_slot,
+                    r.slot_lastuse,
+                    self.src,
+                    self.dst,
+                    self.count,
+                    self.last,
+                    self.last_stamp,
+                    self.counts,
+                )
             if self.side_sleep:
                 dev._sleep(self.side_sleep)
             self.store.gather(
@@ -147,6 +156,51 @@ class Precopy:
         else:
             hidden_states.record_stream(self.stream)
         r.precopy_join = done
+
+    def _plan_xpu(self) -> None:
+        """Put the best predicted miss in the oldest unprotected slot."""
+        if not self.max_copies:
+            return
+        r = self.residency
+        previous = self.last[:1]
+        previous_slot = r.expert_slot.index_select(0, previous.clamp_min(0).long())
+        previous_age = r.slot_lastuse.index_select(0, previous_slot.clamp_min(0).long())
+        used = (previous >= 0) & (previous_slot >= 0) & (previous_age > self.last_stamp)
+        self.counts[1:2].add_(used)
+        self.counts[2:3].add_((previous >= 0) & ~used)
+
+        values, predicted = self.logits[0].float().softmax(dim=0).topk(self.top_k + 1)
+        predicted = predicted[: self.top_k]
+        predicted_slots = r.expert_slot.index_select(0, predicted)
+        eligible = (predicted_slots < 0) & (values[:-1] - values[-1] > self.margin)
+        rank = eligible.to(torch.int32).argmax(dim=0, keepdim=True)
+        copy = eligible.any().view(1)
+        expert = predicted.index_select(0, rank)
+
+        protected = (self.slot_ids[:, None] == predicted_slots[None, :]).any(dim=1)
+        oldest = r.slot_lastuse.masked_fill(protected, torch.iinfo(torch.int32).max)
+        slot = oldest.argmin(dim=0, keepdim=True)
+        evicted = r.slot_expert.index_select(0, slot)
+        evicted_index = evicted.clamp_min(0).long()
+        r.expert_slot.scatter_(
+            0,
+            evicted_index,
+            torch.where(copy & (evicted >= 0), -1, r.expert_slot[evicted_index]),
+        )
+        r.expert_slot.scatter_(
+            0, expert, torch.where(copy, slot.int(), r.expert_slot[expert])
+        )
+        r.slot_expert.scatter_(0, slot, torch.where(copy, expert.int(), evicted))
+        r.slot_lastuse.scatter_(
+            0, slot, torch.where(copy, r.step, r.slot_lastuse[slot])
+        )
+        self.src[:1].copy_(expert)
+        self.dst[:1].copy_(slot)
+        self.count.copy_(copy)
+        self.last[:1].copy_(torch.where(copy, expert, -1))
+        self.last_stamp.copy_(r.step)
+        self.counts[:1].add_(self.count)
+        self.counts[3:4].add_(torch.where(copy, rank, self.top_k))
 
 
 def join(residency) -> None:

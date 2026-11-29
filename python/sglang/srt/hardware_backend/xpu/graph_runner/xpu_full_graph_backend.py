@@ -20,6 +20,11 @@ from torch.profiler import ProfilerActivity, profile
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
+from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
+    has_replay_hooks,
+    replay_until_settled,
+    save_recurrent_state,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
@@ -193,7 +198,16 @@ class FullXPUGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            replay = self._graphs[shape_key].replay
+            if has_replay_hooks():
+                restore = save_recurrent_state(
+                    self._cuda_graph_runner.model_runner.req_to_token_pool,
+                    static_forward_batch.req_pool_indices,
+                )
+                replay()
+                replay_until_settled(replay, restore)
+            else:
+                replay()
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:

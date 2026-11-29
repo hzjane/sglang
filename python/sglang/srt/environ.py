@@ -1637,6 +1637,7 @@ class Envs:
     # ===================================================================
     SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
     SGLANG_PAGED_EXPERTS_DISK_READ_AHEAD = EnvBool(False)
+    SGLANG_PAGED_EXPERTS_XPU_PRECOPY = EnvBool(False)
     # Persistent CuTe DSL AOT objects. Resolved lazily so it tracks
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.

@@ -240,5 +240,62 @@ def test_fp8_decode_graph_replay(block_fp8):
         reset_context()
 
 
+@torch.inference_mode()
+def test_fp8_graph_precopy_respects_the_real_route(block_fp8):
+    from sglang.srt.layers.moe.paged_experts.precopy import Precopy
+
+    rng = torch.Generator().manual_seed(81)
+    weights = _checkpoint_weights(rng, block_fp8)
+    reset_context()
+    graph = torch.xpu.XPUGraph()
+    try:
+        reference = _load_layer(weights, block_fp8, paged=False, no_combine=True)
+        paged = _load_layer(weights, block_fp8, paged=True, graph=True)
+        method = paged.quant_method
+        residency = method.device_executor.residency
+        static = _dispatch([[0, 1, 2, 3]], rng)
+        prediction_input = torch.zeros_like(static.hidden_states)
+        router = torch.eye(16, 256, device="xpu", dtype=torch.bfloat16)
+        precopy = Precopy(method, router, 4, torch.xpu.Stream())
+
+        def step():
+            precopy.launch(prediction_input)
+            return method.apply(paged, static).hidden_states
+
+        stream = torch.xpu.Stream()
+        stream.wait_stream(torch.xpu.current_stream())
+        with torch.xpu.stream(stream):
+            step()
+        stream.synchronize()
+        with torch.xpu.graph(xpu_graph=graph, stream=stream):
+            captured = step()
+
+        for predicted, routed, demand_copies, tallies in (
+            (14, 14, 0, [1, 0, 0]),
+            (15, 13, 1, [2, 1, 0]),
+            (12, 13, 0, [3, 1, 1]),
+        ):
+            prediction_input.zero_()
+            prediction_input[0, :3].fill_(2)
+            prediction_input[0, predicted] = 8
+            dispatch = _dispatch([[0, 1, 2, routed]], rng)
+            static.hidden_states.copy_(dispatch.hidden_states)
+            static.topk_output.topk_ids.copy_(dispatch.topk_output.topk_ids)
+            graph.replay()
+            torch.xpu.synchronize()
+
+            assert precopy.src[0].item() == predicted
+            assert residency.count.item() == demand_copies
+            assert residency.expert_slot[:3].tolist() == [0, 1, 2]
+            assert precopy.counts[:3].tolist() == tallies
+            torch.testing.assert_close(
+                captured, _reference_output(reference, dispatch), atol=5e-4, rtol=0.01
+            )
+    finally:
+        torch.xpu.synchronize()
+        graph.reset()
+        reset_context()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -494,8 +494,14 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         expert_format=expert_format,
         num_experts=num_experts,
         num_resident=num_resident,
-        graphs=not cuda_graph_fully_disabled(),
+        graphs=not (cuda_graph_fully_disabled() or _uses_xpu_breakable_decode()),
         auto_size=requested is None,
+    )
+
+
+def _uses_xpu_breakable_decode() -> bool:
+    return torch.get_default_device().type == "xpu" and check_cuda_graph_backend(
+        Phase.DECODE, Backend.BREAKABLE
     )
 
 
@@ -571,6 +577,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if not (
         check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
         or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+        or _uses_xpu_breakable_decode()
     ):
         problems.append("decode graphs must use the full backend or be disabled")
     load_format = _load_format()
