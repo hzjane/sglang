@@ -197,10 +197,9 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
         self.contract = None
         self._create_runner(layer)
-        # The XPU FP8 method calls its native kernel directly, bypassing its Triton runner.
-        self.contract = contract_for(
-            self.runner, native_xpu=torch.get_default_device().type == "xpu"
-        )
+        # Auto XPU FP8 calls the native kernel directly, even if it built a Triton runner.
+        # An explicit Triton backend uses the standard runner contract.
+        self.contract = contract_for(self.runner, native_xpu=_uses_native_xpu_runner())
         self.contract.check_layer(layer, self.format)
         if self.contract is not XPU:
             check_runs_its_runner(self.base_method)
@@ -484,9 +483,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     num_experts = layer.num_local_experts
     requested = _requested_num_resident()  # None: auto
     if requested is None:
-        alignment = (
-            XPU.slot_alignment if torch.get_default_device().type == "xpu" else 1
-        )
+        alignment = XPU.slot_alignment if _uses_native_xpu_runner() else 1
         num_resident = min(round_up(_router_top_k(layer), alignment), num_experts)
     else:
         num_resident = min(requested, num_experts)
@@ -499,6 +496,12 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+    )
+
+
+def _uses_native_xpu_runner() -> bool:
+    return (
+        torch.get_default_device().type == "xpu" and get_moe_runner_backend().is_auto()
     )
 
 
@@ -551,10 +554,13 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if xpu:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
             problems.append("XPU prefill graphs must be disabled")
-        if not get_moe_runner_backend().is_auto():
-            problems.append("XPU paged experts requires --moe-runner-backend auto")
+        backend = get_moe_runner_backend()
+        if not (backend.is_auto() or backend.is_triton()):
+            problems.append(
+                "XPU paged experts requires --moe-runner-backend auto or triton"
+            )
         if layer.moe_runner_config.params_dtype != torch.bfloat16:
-            problems.append("the native XPU FP8 MoE runner requires --dtype bfloat16")
+            problems.append("the XPU FP8 MoE runner requires --dtype bfloat16")
     elif not (
         check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
         or check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
@@ -578,7 +584,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             f"--paged-experts-num-resident must be at least the router's top-k ({top_k})"
         )
-    if xpu:
+    if _uses_native_xpu_runner():
         alignment = XPU.slot_alignment
         slots = min(
             num_resident if num_resident is not None else round_up(top_k, alignment),

@@ -17,6 +17,7 @@ if is_xpu():
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.layers.moe.utils import initialize_moe_config
     from sglang.srt.layers.quantization.fp8 import Fp8Config
     from sglang.srt.model_executor.cuda_graph_config import (
         Backend,
@@ -26,8 +27,23 @@ if is_xpu():
     from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
     from sglang.srt.server_args import ServerArgs
 
+
+def _runner_backend():
+    if not is_xpu():
+        return None
+    if getattr(torch.xpu.get_device_properties(), "is_integrated_gpu", False):
+        return "triton"
+    try:
+        return "auto" if is_xe2_arch() else None
+    except RuntimeError as exc:
+        if "Unsupported XPU architecture" not in str(exc):
+            raise
+        return None
+
+
+MOE_RUNNER_BACKEND = _runner_backend()
 pytestmark = pytest.mark.skipif(
-    not is_xpu() or not is_xe2_arch(), reason="Native FP8 MoE requires Xe2 XPU"
+    MOE_RUNNER_BACKEND is None, reason="Requires an XPU with an FP8 MoE runner"
 )
 
 
@@ -40,6 +56,7 @@ def _load_layer(weights, block_fp8, *, paged, graph=False, no_combine=False):
     args = ServerArgs(
         model_path="dummy",
         device="xpu",
+        moe_runner_backend=MOE_RUNNER_BACKEND,
         enable_paged_experts=paged,
         paged_experts_num_resident=8,
         cuda_graph_config=CudaGraphConfig(
@@ -48,6 +65,7 @@ def _load_layer(weights, block_fp8, *, paged, graph=False, no_combine=False):
         ),
     )
     publish(args, role="test", ranks=SpawnRanks(world_rank=0))
+    initialize_moe_config()
     with torch.device("xpu"):
         layer = FusedMoE(
             num_experts=16,
@@ -67,11 +85,17 @@ def _load_layer(weights, block_fp8, *, paged, graph=False, no_combine=False):
         for expert, row in enumerate(rows):
             param.weight_loader(param, row, name, shard, expert_id=expert)
     layer.quant_method.process_weights_after_loading(layer)
-    if no_combine:
-        layer.quant_method.moe_runner_config = replace(
-            layer.quant_method.moe_runner_config,
-            no_combine=True,
-            no_combine_keep_router_weight=True,
+    if not paged:
+        # The Triton baseline can write into its input. Both methods must see the
+        # same hidden states when they run on the shared dispatch in these tests.
+        layer.quant_method.create_moe_runner(
+            layer,
+            replace(
+                layer.quant_method.moe_runner_config,
+                inplace=False,
+                no_combine=no_combine,
+                no_combine_keep_router_weight=no_combine,
+            ),
         )
     return layer
 

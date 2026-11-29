@@ -213,7 +213,7 @@ class DeviceExecutor:
         partial = self.base_method.apply(
             layer=layer, dispatch_output=wave_output
         ).hidden_states
-        if self._xpu and capturing:
+        if self.contract is runners.XPU and capturing:
             from sgl_kernel import moe
 
             # A larger eager prefill can replace the wheel's grow-only buffers.

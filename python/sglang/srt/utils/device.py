@@ -491,8 +491,11 @@ def get_available_gpu_memory(
         if empty_cache:
             empty_device_cache(torch.xpu)
         used_memory = torch.xpu.memory_allocated(gpu_id)
-        total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
+        props = torch.xpu.get_device_properties(gpu_id)
+        free_gpu_memory = props.total_memory - used_memory
+        if getattr(props, "is_integrated_gpu", False):
+            # Shared memory also backs CPU allocations and other GPU processes.
+            free_gpu_memory = min(free_gpu_memory, psutil.virtual_memory().available)
 
     elif device == "hpu":
         num_gpus = torch.hpu.device_count()

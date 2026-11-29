@@ -1171,7 +1171,8 @@ class ExecMoe(msgspec.Struct):
         "Decode CUDA graphs (full backend) are captured up to K // top_k requests; prefill "
         "graphs must be breakable or disabled. XPU supports online FP8 (BF16/FP16 checkpoint "
         "with --quantization fp8) and serialized FP8 with 128x128 block scales. On XPU use "
-        "--dtype bfloat16, pinned host memory, eager prefill and eager or full graph decode.",
+        "--dtype bfloat16 and eager prefill with eager or full graph decode. Select "
+        "--moe-runner-backend triton on XPU devices without the native FP8 MoE kernel.",
     ] = False
     paged_experts_num_resident: A[
         Optional[int],
