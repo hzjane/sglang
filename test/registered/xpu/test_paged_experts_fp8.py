@@ -297,5 +297,101 @@ def test_fp8_graph_precopy_respects_the_real_route(block_fp8):
         reset_context()
 
 
+@torch.inference_mode()
+def test_fp8_graph_gathers_only_ready_prefetch_rows(block_fp8):
+    from sglang.kernels.ops.moe.paged_experts_xpu import (
+        paged_experts_decide,
+        paged_experts_gather,
+    )
+    from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
+
+    rng = torch.Generator().manual_seed(45)
+    reset_context()
+    graph = torch.xpu.XPUGraph()
+    try:
+        layer = _load_layer(
+            _checkpoint_weights(rng, block_fp8), block_fp8, paged=True, graph=True
+        )
+        store = layer.quant_method.store
+        r = layer.quant_method.device_executor.residency
+        states = (r.step, r.slot_expert, r.expert_slot, r.slot_lastuse)
+        initial = tuple(tensor.clone() for tensor in states)
+        routes = torch.tensor([12, 14, 8, 9], dtype=torch.int32, device="xpu")
+        weights = torch.ones(4, dtype=torch.float32, device="xpu")
+        ids, scores = torch.empty_like(routes), torch.empty_like(weights)
+        ready = torch.full((3,), -1, dtype=torch.int32, device="xpu")
+        hit_count = torch.zeros(1, dtype=torch.int32, device="xpu")
+        scratch = tuple(
+            rows.reshape(rows.shape[0], -1)
+            .view(torch.uint8)[[12, 14, 8]]
+            .view(rows.dtype)
+            .reshape(3, *rows.shape[1:])
+            .to("xpu")
+            for rows in store.host.values()
+        )
+        pointers = make_kernel_ptr_table(
+            scratch, torch.device("xpu", 0), host_memory_registered=False
+        )
+
+        def step():
+            for tensor, saved in zip(states, initial):
+                tensor.copy_(saved)
+            hit_count.zero_()
+            paged_experts_decide(
+                routes,
+                weights,
+                r.step,
+                r.slot_expert,
+                r.expert_slot,
+                r.slot_lastuse,
+                r.src,
+                r.dst,
+                r.count,
+                ids,
+                scores,
+                ready_expert=ready,
+                prefetch_hits=hit_count,
+            )
+            paged_experts_gather(
+                *store._gather_args, r.src, r.dst, r.count, blocks=256, scratch=pointers
+            )
+
+        stream = torch.xpu.Stream()
+        stream.wait_stream(torch.xpu.current_stream())
+        with torch.xpu.stream(stream):
+            step()
+        stream.synchronize()
+        with torch.xpu.graph(xpu_graph=graph, stream=stream):
+            step()
+
+        for candidates, expected, hits in (
+            ([12, 14, 8], [-1, -2, -3, 9], 3),
+            ([12, 14, -1], [-1, -2, 8, 9], 2),
+            ([-1, 14, -1], [12, -2, 8, 9], 1),
+            ([3, 4, 5], [12, 14, 8, 9], 0),
+            ([-1, -1, -1], [12, 14, 8, 9], 0),
+        ):
+            ready.copy_(torch.tensor(candidates, dtype=torch.int32))
+            graph.replay()
+            torch.xpu.synchronize()
+            assert r.src[:4].tolist() == expected
+            assert hit_count.item() == hits
+            for name, rows in store.host.items():
+                table = getattr(layer, name)
+                values = (
+                    table.reshape(table.shape[0], -1)
+                    .view(torch.uint8)[ids.long()]
+                    .cpu()
+                )
+                wanted = rows.reshape(rows.shape[0], -1).view(torch.uint8)[
+                    routes.cpu().long()
+                ]
+                assert torch.equal(values, wanted)
+    finally:
+        torch.xpu.synchronize()
+        graph.reset()
+        reset_context()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

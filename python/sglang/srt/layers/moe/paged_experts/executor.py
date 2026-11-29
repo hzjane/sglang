@@ -164,6 +164,8 @@ class DeviceExecutor:
         # The next MoE layer's pre-copy, launched after this layer's gather; set by
         # ``precopy.install``.
         self.precopy_next = None
+        self.xpu_prefetch_in = None
+        self.xpu_prefetch_out = None
 
     def run(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -174,11 +176,30 @@ class DeviceExecutor:
             from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
 
         r = self.residency
+        capturing = is_device_stream_capturing(r.step.device)
+        incoming, outgoing = self.xpu_prefetch_in, self.xpu_prefetch_out
+        prefetch = incoming or outgoing
+        staged = (
+            prefetch is not None
+            and capturing
+            and dispatch_output.hidden_states.shape[0] == 1
+        )
+        if staged:
+            if outgoing is not None:
+                outgoing.predict(dispatch_output.hidden_states)
+            prefetch.owner.stage(incoming, outgoing)
+        elif not capturing and outgoing is not None and outgoing.index == 0:
+            outgoing.owner.log_stats()
         join(r)  # a pre-copy into this layer finishes before its decide
         topk_output = dispatch_output.topk_output
         topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
+        extra = (
+            {"ready_expert": incoming.ready, "prefetch_hits": incoming.hits}
+            if staged and incoming is not None
+            else {}
+        )
         paged_experts_decide(
             topk_ids.flatten().to(torch.int32),
             topk_weights.flatten().to(torch.float32),
@@ -191,9 +212,12 @@ class DeviceExecutor:
             r.count,
             run_ids.view(-1),
             run_w.view(-1),
+            **extra,
         )
-        self.store.gather(src=r.src, dst=r.dst, count=r.count)
-        capturing = is_device_stream_capturing(r.step.device)
+        if staged and incoming is not None:
+            incoming.gather()
+        else:
+            self.store.gather(src=r.src, dst=r.dst, count=r.count)
         if not capturing:
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
