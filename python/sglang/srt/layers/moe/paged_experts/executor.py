@@ -48,6 +48,7 @@ class EagerExecutor:
         self.routed_scaling_factor = routed_scaling_factor
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
+        self.precopy_next = None
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
@@ -107,6 +108,8 @@ class EagerExecutor:
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
             self.store.page_in(layer=layer, loads=wave.loads)
+            if w == 0 and self.precopy_next is not None:
+                self.precopy_next(dispatch_output.hidden_states)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.

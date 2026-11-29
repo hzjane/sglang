@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import List, Optional
 
 import torch
@@ -277,3 +280,130 @@ def install(model) -> int:
         len(moes),
     )
     return len(precopies)
+
+
+class DiskReadAhead:
+    """One predicted expert for the next eager XPU MoE layer. A read lives in private
+    staging until the true router asks for it, so speculation cannot displace a host row.
+    """
+
+    def __init__(self):
+        self.worker = ThreadPoolExecutor(1, thread_name_prefix="expert-read-ahead")
+        self.pending = None
+        self.target = None
+        self.recent = deque(maxlen=32)
+        self.attempts = 0
+        self.completed = 0
+        self.used = 0
+
+    def launch(self, hidden_states, *, store, weight, policy) -> None:
+        if hidden_states.shape[0] != 1:
+            return
+        unused = self._take_ready()
+        if unused is not None:
+            _, buffer = unused
+            buffer.close()
+            self._record(False)
+        if self.pending is not None:
+            return
+        self.attempts += 1
+        # Sample occasionally when fewer than a quarter of the recent reads were useful.
+        if (
+            len(self.recent) == self.recent.maxlen
+            and 4 * sum(self.recent) < len(self.recent)
+            and self.attempts % 8
+        ):
+            return
+
+        # The next router's argmax is unchanged by softmax. Submit it before the current
+        # layer's expert compute, so the worker can do the I/O while that compute runs.
+        logits = torch.mm(hidden_states.to(weight.dtype), weight.t())
+        predicted = torch.empty(1, device="cpu", dtype=torch.int64, pin_memory=True)
+        predicted.copy_(logits.argmax(dim=1), non_blocking=True)
+        ready = torch.xpu.Event()
+        ready.record(torch.xpu.current_stream(weight.device))
+        available = store.in_host_rows() | policy.resident.keys()
+        self.target = store
+        self.pending = self.worker.submit(
+            self._read, store.reader, ready, predicted, available
+        )
+
+    @staticmethod
+    def _read(reader, ready, predicted, available):
+        ready.synchronize()
+        expert = int(predicted[0])
+        if expert in available:
+            return None
+        return expert, reader.read_object(expert)
+
+    def _take_ready(self):
+        if self.pending is None or not self.pending.done():
+            return None
+        pending, self.pending, self.target = self.pending, None, None
+        try:
+            return pending.result()
+        except OSError:
+            logger.debug("Paged experts: speculative SSD read failed", exc_info=True)
+            return None
+
+    def consume(self, store, reads):
+        if self.target is not store:
+            return reads
+        staged = self._take_ready()
+        if staged is None:
+            return reads
+        expert, buffer = staged
+        with buffer:
+            for index, (requested, dests) in enumerate(reads):
+                if requested == expert:
+                    store.reader.copy_object(buffer, dests)
+                    self._record(True)
+                    return reads[:index] + reads[index + 1 :]
+        self._record(False)
+        return reads
+
+    def _record(self, used: bool) -> None:
+        self.recent.append(used)
+        self.completed += 1
+        self.used += used
+        if self.completed % self.recent.maxlen == 0:
+            logger.debug(
+                "Paged experts: SSD read-ahead used %d of %d completed predictions",
+                self.used,
+                self.completed,
+            )
+
+
+def install_xpu_disk_read_ahead(model) -> int:
+    from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
+    from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
+
+    layers = getattr(getattr(model, "model", None), "layers", None) or []
+    read_ahead = DiskReadAhead()
+    linked = 0
+    for layer, next_layer in zip(layers, layers[1:]):
+        moe, target = getattr(layer, "mlp", None), getattr(next_layer, "mlp", None)
+        source_method = getattr(getattr(moe, "experts", None), "quant_method", None)
+        target_method = getattr(getattr(target, "experts", None), "quant_method", None)
+        if not (
+            isinstance(source_method, PagedExpertsMoEMethod)
+            and isinstance(target_method, PagedExpertsMoEMethod)
+            and not source_method.graphs
+            and not target_method.graphs
+            and isinstance(target_method.store, TieredExpertStore)
+            and _routing_ok(target) is None
+        ):
+            continue
+        weight = getattr(getattr(target, "gate", None), "weight", None)
+        if weight is None or weight.shape[0] != target_method.num_experts:
+            continue
+        target_method.store.read_ahead = read_ahead
+        source_method.executor.precopy_next = partial(
+            read_ahead.launch,
+            store=target_method.store,
+            weight=weight.data,
+            policy=target_method.policy,
+        )
+        linked += 1
+    logger.info("Paged experts: SSD read-ahead into %d eager XPU MoE layers", linked)
+    return linked

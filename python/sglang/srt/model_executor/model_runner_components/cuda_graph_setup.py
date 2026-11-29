@@ -760,16 +760,15 @@ def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:
     """Capture device graphs."""
-    if (
-        get_exec().moe.enable_paged_experts
-        and not model_runner.is_draft_worker
-        and not current_platform.is_xpu
-    ):
-        from sglang.srt.layers.moe.paged_experts.precopy import install
+    if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
+        from sglang.srt.layers.moe.paged_experts import precopy
 
         # The paged executors are final (sizing ran with the memory pool): link the
         # pre-copies before any decode capture.
-        install(model_runner.model)
+        if not current_platform.is_xpu:
+            precopy.install(model_runner.model)
+        elif envs.SGLANG_PAGED_EXPERTS_DISK_READ_AHEAD.get():
+            precopy.install_xpu_disk_read_ahead(model_runner.model)
     if model_runner.is_draft_worker:
         memory_phase = "draft_decode"
     elif model_runner.spec_algorithm.is_speculative():

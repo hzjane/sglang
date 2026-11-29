@@ -423,6 +423,7 @@ class TieredExpertStore(HostExpertStore):
         self.cache = cache
         self.num_rows = num_rows
         self._reader = None  # opened at the first read
+        self.read_ahead = None
         # Which expert each host row holds (-1: none), and when it was last written; with steps
         # decided on the GPU, the device copies in ``state`` are authoritative between
         # host-planned steps.
@@ -632,6 +633,8 @@ class TieredExpertStore(HostExpertStore):
             torch.get_device_module(self.device).current_stream(
                 self.device
             ).synchronize()
+        if reads and self.read_ahead is not None:
+            reads = self.read_ahead.consume(self, reads)
         read_many([(self.reader, reads)])
         self.apply(layer, copies)
 

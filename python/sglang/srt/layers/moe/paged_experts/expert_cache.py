@@ -724,6 +724,24 @@ class ExpertReader:
         if os.preadv(self.fd, buffers, offset) != expected:
             raise OSError(f"Paged experts: short read at {offset} of {self.path}")
 
+    def read_object(self, expert: int) -> mmap.mmap:
+        """Read one whole expert into independent aligned storage for read-ahead."""
+        size = self.layout.object_bytes
+        buffer = mmap.mmap(-1, size)
+        address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+        try:
+            self.preadv(_HEADER_BYTES + expert * size, [(address, size)])
+        except BaseException:
+            buffer.close()
+            raise
+        return buffer
+
+    def copy_object(self, buffer: mmap.mmap, dests: Dict[str, int]) -> None:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+        for name, dest in dests.items():
+            _, _, offset, nbytes = self.layout.tensors[name]
+            ctypes.memmove(dest, address + offset, nbytes)
+
 
 _reads: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
