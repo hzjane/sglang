@@ -226,16 +226,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.num_resident,
             getattr(layer, "layer_id", None),
         )
-        if self.tiered and accelerator_type() != "cuda":
+        if self.tiered and accelerator_type() not in ("cuda", "xpu"):
             raise RuntimeError(
-                "Paged experts: the disk tier registers its host rows with CUDA, not "
-                f"available on {accelerator_type()}; raise --paged-experts-host-memory-gb "
+                f"Paged experts: the disk tier is unavailable on {accelerator_type()}; "
+                "raise --paged-experts-host-memory-gb "
                 "so that every expert fits in host memory"
             )
         if self.tiered and not self.loads.waiting:
             _cannot_tier("the checkpoint is not loaded as mapped safetensors files")
-        if self.tiered and self.graphs and self.contract is XPU:
-            _cannot_tier("XPU disk reads require --cuda-graph-backend-decode disabled")
 
     @property
     def tiered(self) -> bool:

@@ -476,11 +476,11 @@ class TieredExpertStore(HostExpertStore):
         self.row_stamp = [0] * self.num_rows
         read_many([(self.reader, [(e, self._dests(r)) for r, e in enumerate(first)])])
         self.reader.drop_staging()  # sized for all R rows; later reads take at most K
-        if not getattr(layer, next(iter(self.host))).is_cuda:
+        table = getattr(layer, next(iter(self.host)))
+        if not table.is_cuda and not (self._xpu and device_planned):
             return  # eager XPU and CPU use tensor copies
-        # Host-planned moves copy through the same kernel as the captured ones.
+        self.device = table.device
         self.bind_device_gather(layer)
-        self.device = self._gather_args[0].device
         if not device_planned:
             return
         model = current_model()
@@ -498,7 +498,10 @@ class TieredExpertStore(HostExpertStore):
             self.d_clock,
         ) = self.state.split([3 * k, e, r, r, 1])
         self.doorbell = doorbell.view(3, k)
-        self.rows_out = torch.full((k,), -1, dtype=torch.int32, device=self.device)
+        if self._xpu:
+            self.plan_entries = torch.arange(k, dtype=torch.int32, device=self.device)
+        else:
+            self.rows_out = torch.full((k,), -1, dtype=torch.int32, device=self.device)
         self.write_maps()
 
     def _dests(self, row: int) -> Dict[str, int]:
@@ -637,11 +640,15 @@ class TieredExpertStore(HostExpertStore):
     def gather(self, src, dst, count) -> None:
         """Copy each planned expert ``src[i]`` (``i < count[0]``) from its host row into slot
         ``dst[i]`` (the slot's old expert is dropped); experts only on disk are flagged for the
-        host. In a captured step the maps and the missing flags go first, then the layer's row
+        host. On XPU, the replay hook resolves the misses and reruns the step. In a CUDA
+        capture the maps and the missing flags go first, then the layer's row
         is published (the host starts reading the disk), then the host-row hits are copied
         while it reads, and the step waits for its reads (``await_reads``). The host never
         reads into a row these copies read: ``plan`` skips the rows stamped with the published
         clock. Outside a capture the host pages them in after the step (``resolve_pending``)."""
+        if self._xpu:
+            self._gather_xpu(src, dst, count)
+            return
         from sglang.kernels.ops.moe.paged_experts import (
             paged_experts_rows_to_slots,
             paged_experts_tiered_plan,
@@ -664,6 +671,27 @@ class TieredExpertStore(HostExpertStore):
         paged_experts_rows_to_slots(*self._gather_args, self.rows_out, dst, count)
         if capturing:
             self._device_state.await_reads(self)
+
+    def _gather_xpu(self, src, dst, count) -> None:
+        active = self.plan_entries < count
+        experts = torch.where(active, src, 0).long()
+        rows = self.d_expert_row.index_select(0, experts)
+        hits = active & (rows >= 0)
+        self.doorbell[0].copy_(active & ~hits)
+        self.doorbell[1].copy_(src)
+        self.doorbell[2].copy_(dst)
+        self.d_clock.add_(1)
+        # A zero update leaves the stamps of inactive entries and misses alone.
+        self.d_row_stamp.scatter_reduce_(
+            0,
+            rows.clamp_min(0).long(),
+            torch.where(hits, self.d_clock, 0),
+            reduce="amax",
+        )
+        # Pack just the host hits into the existing XPU gather's contiguous plan.
+        host_rows, order = torch.where(hits, rows, self.num_rows).sort()
+        hit_count = hits.sum(dim=0, keepdim=True, dtype=torch.int32)
+        super().gather(host_rows, dst.index_select(0, order), hit_count)
 
     def resolve_pending(self) -> None:
         """Outside a graph replay: page in at once what the last ``gather`` left on disk."""
@@ -872,8 +900,12 @@ class _DeviceState:
             used[:, :k].zero_()
         if not flagged:
             return False
-        plans = [(store, *self._plan(store, row)) for store, row in flagged]
-        read_many([(store.reader, reads) for store, _, reads in plans])
+        try:
+            plans = [(store, *self._plan(store, row)) for store, row in flagged]
+            read_many([(store.reader, reads) for store, _, reads in plans])
+        except Exception as exc:
+            self.failed = exc
+            raise
         for store, copies, _ in plans:
             store.apply(store.layer, copies)
             store.write_maps()
