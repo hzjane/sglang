@@ -724,17 +724,11 @@ class ExpertReader:
         if os.preadv(self.fd, buffers, offset) != expected:
             raise OSError(f"Paged experts: short read at {offset} of {self.path}")
 
-    def read_object(self, expert: int) -> mmap.mmap:
-        """Read one whole expert into independent aligned storage for read-ahead."""
+    def read_object(self, expert: int, buffer: mmap.mmap) -> None:
+        """Read one whole expert into aligned storage owned by read-ahead."""
         size = self.layout.object_bytes
-        buffer = mmap.mmap(-1, size)
         address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
-        try:
-            self.preadv(_HEADER_BYTES + expert * size, [(address, size)])
-        except BaseException:
-            buffer.close()
-            raise
-        return buffer
+        self.preadv(_HEADER_BYTES + expert * size, [(address, size)])
 
     def copy_object(self, buffer: mmap.mmap, dests: Dict[str, int]) -> None:
         address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
@@ -766,6 +760,11 @@ def read_many(batches) -> None:
         wait_reads(_submit(jobs, copies))
     else:
         _copy(copies)
+
+
+def start_reads(batches):
+    """Submit reads so the caller can transfer ready rows before waiting."""
+    return _submit(*_jobs(batches))
 
 
 def wait_reads(started) -> None:

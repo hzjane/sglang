@@ -37,6 +37,8 @@ from sglang.srt.layers.moe.paged_experts.expert_cache import (
     check_groups,
     checked_groups,
     read_many,
+    start_reads,
+    wait_reads,
 )
 from sglang.srt.layers.moe.paged_experts.formats import build_store
 from sglang.srt.layers.moe.paged_experts.store import HostExpertStore, RowsLike
@@ -626,6 +628,8 @@ class TieredExpertStore(HostExpertStore):
 
     def page_in(self, layer, loads: Sequence[Tuple[int, int]]) -> None:
         if not loads:
+            if self.read_ahead is not None:
+                self.read_ahead.consume(self, [])
             return
         copies, reads = self.plan(loads)
         if reads and self.device is not None:
@@ -633,8 +637,25 @@ class TieredExpertStore(HostExpertStore):
             torch.get_device_module(self.device).current_stream(
                 self.device
             ).synchronize()
-        if reads and self.read_ahead is not None:
+        disk_reads = reads
+        if self.read_ahead is not None:
             reads = self.read_ahead.consume(self, reads)
+        if self._xpu and reads and len(reads) < len(copies):
+            # The read destinations and the ready rows are disjoint. Move the ready
+            # rows while requests for the remaining rows are in flight.
+            hit_count = len(copies) - len(disk_reads)
+            ready = copies[:hit_count]
+            still_needed = {expert for expert, _ in reads}
+            pending = []
+            for (expert, _), pair in zip(disk_reads, copies[hit_count:]):
+                (pending if expert in still_needed else ready).append(pair)
+            started = start_reads([(self.reader, reads)])
+            try:
+                self.apply(layer, ready)
+            finally:
+                wait_reads(started)
+            self.apply(layer, pending)
+            return
         read_many([(self.reader, reads)])
         self.apply(layer, copies)
 

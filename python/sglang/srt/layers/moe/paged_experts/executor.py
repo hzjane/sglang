@@ -68,6 +68,8 @@ class EagerExecutor:
     def _run(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
+        if self.precopy_next is not None:
+            self.precopy_next(dispatch_output.hidden_states)
         topk_output = dispatch_output.topk_output
         topk_ids = topk_output.topk_ids
         # Routed entries per expert (padding at index E), read with the device residency
@@ -108,8 +110,6 @@ class EagerExecutor:
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
             self.store.page_in(layer=layer, loads=wave.loads)
-            if w == 0 and self.precopy_next is not None:
-                self.precopy_next(dispatch_output.hidden_states)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
