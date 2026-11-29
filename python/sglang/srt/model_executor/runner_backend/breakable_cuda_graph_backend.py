@@ -19,6 +19,7 @@ No torch.compile.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -29,6 +30,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
     BaseBreakableGraphBackend,
@@ -62,6 +64,17 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _map_logits_tensors(output: LogitsProcessorOutput, fn: Callable):
+    return replace(
+        output,
+        **{
+            field.name: fn(value)
+            for field in fields(output)
+            if torch.is_tensor(value := getattr(output, field.name))
+        },
+    )
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
@@ -227,7 +240,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if output is None:
             return None
         if torch.is_tensor(output):
-            return output.new_empty((size, *output.shape[1:]))
+            shape = (size, *output.shape[1:]) if output.ndim else ()
+            return output.new_empty(shape)
+        if isinstance(output, LogitsProcessorOutput):
+            return _map_logits_tensors(
+                output, lambda value: self._alloc_full_buffer(value, size)
+            )
         if isinstance(output, PPProxyTensors):
             return PPProxyTensors(
                 {
@@ -245,7 +263,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if output is None:
             return None
         if torch.is_tensor(output):
-            return output[:num_tokens]
+            return output[:num_tokens] if output.ndim else output
+        if isinstance(output, LogitsProcessorOutput):
+            return _map_logits_tensors(
+                output, lambda value: self._slice_output(value, num_tokens)
+            )
         if isinstance(output, PPProxyTensors):
             return output[:num_tokens]
         if isinstance(output, tuple):
@@ -265,7 +287,20 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 f"{type(output)} vs {type(output_buffer)}"
             )
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
-            output_buffer[:num_tokens].copy_(output[:num_tokens])
+            self._slice_output(output_buffer, num_tokens).copy_(
+                self._slice_output(output, num_tokens)
+            )
+            return
+        if isinstance(output, LogitsProcessorOutput) and isinstance(
+            output_buffer, LogitsProcessorOutput
+        ):
+            for field in fields(output):
+                value, buffer = (
+                    getattr(output, field.name),
+                    getattr(output_buffer, field.name),
+                )
+                if torch.is_tensor(value) or torch.is_tensor(buffer):
+                    self._copy_output_to_buffer(value, buffer, num_tokens)
             return
         if isinstance(output, PPProxyTensors) and isinstance(
             output_buffer, PPProxyTensors

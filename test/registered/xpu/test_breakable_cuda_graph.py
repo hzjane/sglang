@@ -8,6 +8,8 @@ Two test classes:
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -183,6 +185,40 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
         graph.replay()
         get_device_module().synchronize()
         self.assertTrue(torch.allclose(y, torch.full((4,), 33.0, device=self.device)))
+
+    def test_decode_logits_replay(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.runner.shape_key import ShapeKey
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+
+        x = torch.zeros((1, 4), device=self.device)
+
+        def forward():
+            return LogitsProcessorOutput(next_token_logits=x + 1, hidden_states=x + 2)
+
+        runner = SimpleNamespace(
+            device_module=get_device_module(),
+            model_runner=None,
+            cuda_graph_output_capacity_rows=lambda _: None,
+            cuda_graph_output_rows=lambda _: None,
+        )
+        with patch(
+            "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
+            return_value=SimpleNamespace(
+                tp_group=SimpleNamespace(barrier=lambda: None)
+            ),
+        ):
+            backend = BreakableCudaGraphBackend(runner)
+        key = ShapeKey(size=1)
+        with backend.capture_session(get_device_module().Stream(self.device)):
+            backend.capture_one(key, forward)
+        x.fill_(5)
+        out = backend.replay(key, static_forward_batch=None)
+        torch.testing.assert_close(out.next_token_logits, torch.full_like(x, 6))
+        torch.testing.assert_close(out.hidden_states, torch.full_like(x, 7))
+        backend.cleanup()
 
 
 class TestBreakGraphHelper(CustomTestCase):
