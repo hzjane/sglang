@@ -202,6 +202,8 @@ class DeviceExecutor:
             pre is not None
             and dispatch_output.hidden_states.shape[0] > 0
             and not is_in_breakable_cuda_graph()
+            # XPU pre-copy is enabled for full graph decode.
+            and (not self._xpu or capturing)
         ):
             pre.launch(dispatch_output.hidden_states)
         # Every routed expert is now resident; padding got slot 0 and weight 0.

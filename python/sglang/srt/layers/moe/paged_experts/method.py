@@ -579,7 +579,8 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
         or _uses_xpu_breakable_decode()
     ):
-        problems.append("decode graphs must use the full backend or be disabled")
+        options = "full, breakable, or disabled" if xpu else "full or disabled"
+        problems.append(f"decode graph backend must be {options}")
     load_format = _load_format()
     if load_format not in _LOAD_FORMATS:
         problems.append(

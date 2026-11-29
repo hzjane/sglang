@@ -12,8 +12,9 @@ prediction takes a page-in off the critical path; a wrong one costs its copy and
 
 Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
 top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
-Runs in full decode graphs and eager steps with a device executor. XPU pre-copy is opt-in
-and copies at most one expert. Breakable graphs can split the fork from its join.
+Runs in full decode graphs and, on CUDA, eager steps with a device executor. XPU pre-copy
+is opt-in, plans on the main stream, and copies at most one expert on the side stream.
+Breakable graphs can split the fork from its join.
 """
 
 from __future__ import annotations
@@ -108,26 +109,24 @@ class Precopy:
         )
 
     def launch(self, hidden_states: torch.Tensor) -> None:
-        """After the predicting layer's gather: predict, plan and copy on the side stream; the
-        target's next ``join`` waits for it."""
+        """After the predicting layer's gather, prepare the next layer's copy, which
+        the target waits for in ``join``."""
         r = self.residency
         dev = torch.get_device_module(self.weight.device)
         main = dev.current_stream()
+        if self._xpu:
+            # Keep the router GEMV and tensor planning on the capture stream. Moving
+            # them onto the copy stream can stall full-model XPU graph replay.
+            self._predict(hidden_states)
+            self._plan_xpu()
         self.stream.wait_stream(main)
         with device_stream_context(self.stream):
-            x = hidden_states[:1]
-            if x.dtype != self.weight.dtype:
-                x = x.to(self.weight.dtype)
-            torch.mm(x, self.weight.t(), out=self.router_out)
-            if self.router_out is not self.logits:
-                self.logits.copy_(self.router_out)
-            if self._xpu:
-                self._plan_xpu()
-            else:
+            if not self._xpu:
                 from sglang.kernels.ops.moe.paged_experts import (
                     paged_experts_precopy_plan,
                 )
 
+                self._predict(hidden_states)
                 paged_experts_precopy_plan(
                     self.logits[0],
                     self.top_k,
@@ -151,11 +150,18 @@ class Precopy:
             )
             done = dev.Event()
             done.record(self.stream)
-        if is_device_stream_capturing(self.weight.device):
-            self.keep.append(hidden_states)
-        else:
-            hidden_states.record_stream(self.stream)
+        if not self._xpu:
+            if is_device_stream_capturing(self.weight.device):
+                self.keep.append(hidden_states)
+            else:
+                hidden_states.record_stream(self.stream)
         r.precopy_join = done
+
+    def _predict(self, hidden_states: torch.Tensor) -> None:
+        x = hidden_states[:1].to(self.weight.dtype)
+        torch.mm(x, self.weight.t(), out=self.router_out)
+        if self.router_out is not self.logits:
+            self.logits.copy_(self.router_out)
 
     def _plan_xpu(self) -> None:
         """Put the best predicted miss in the oldest unprotected slot."""
